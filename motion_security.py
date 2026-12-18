@@ -1,5 +1,5 @@
 """
-Motion-Triggered Security Monitor
+AI Object Recognition and Motion Security Monitor
 
 A live-webcam security application built with classical OpenCV techniques.
 It watches a scene, separates moving objects from the static background,
@@ -18,7 +18,7 @@ OpenCV topics used (from the laboratory list):
 Controls (while the window is focused):
     q / ESC  quit            r  reset background model
     s        save snapshot   m  toggle mask view
-    f        toggle Haar face check
+    f        toggle optional Haar face fallback
     z        toggle watch-zone restriction (zone = center 80% of the frame)
 
 Run:
@@ -33,6 +33,11 @@ import os
 import time
 from collections import deque
 from datetime import datetime
+
+import helpers.date_helper
+import helpers.file_helper
+import helpers.string_helper
+import helpers.validation_helper
 
 import cv2
 import numpy as np
@@ -65,7 +70,7 @@ class TrackedObject:
         self.trail = deque([centroid], maxlen=TRAIL_LENGTH)
         self.age = 1               # frames since first seen
         self.missing = 0           # consecutive frames not matched
-        self.label = "MOTION"      # becomes "PERSON" if a face is found
+        self.label = "UNKNOWN MOTION"
 
     def update(self, centroid, bbox):
         self.centroid = centroid
@@ -219,8 +224,43 @@ def label_people(cascade, gray, tracks):
             continue
         faces = cascade.detectMultiScale(roi, scaleFactor=1.2,
                                          minNeighbors=5, minSize=(30, 30))
-        obj.label = "PERSON" if len(faces) > 0 else "MOTION"
+        obj.label = "PERSON" if len(faces) > 0 else "UNKNOWN MOTION"
 
+
+
+def recognize_objects(models, frame, confidence):
+    results = []
+    for model in models:
+        result = model.predict(frame, imgsz=320, conf=confidence, device="cpu", verbose=False)[0]
+        for box in result.boxes:
+            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+            label = str(result.names[int(box.cls.item())]).upper()
+            results.append((x1, y1, x2, y2, label, float(box.conf.item())))
+    return results
+
+
+def associate_recognition(tracks, recognized):
+    for obj in tracks.values():
+        obj.label = "UNKNOWN MOTION"
+        if obj.missing:
+            continue
+        x, y, w, h = obj.bbox
+        best = 0.0
+        for a, b, c, d, label, confidence in recognized:
+            intersection = max(0, min(x+w,c)-max(x,a)) * max(0,min(y+h,d)-max(y,b))
+            smaller = min(w*h, (c-a)*(d-b))
+            score = intersection / max(1, smaller)
+            if score >= 0.3 and score * confidence > best:
+                best = score * confidence
+                obj.label = label
+
+
+def draw_recognition(frame, recognized):
+    for x1, y1, x2, y2, label, confidence in recognized:
+        color = (0, 0, 255) if label == "PERSON" else (0, 210, 0)
+        cv2.rectangle(frame, (x1,y1), (x2,y2), color, 2)
+        cv2.putText(frame, f"{label} {confidence:.0%}", (max(0,x1), max(45,y1-6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
 
 
 # 4. VISUALISATION  (Topic a: drawing overlays)
@@ -237,7 +277,7 @@ def draw_overlays(frame, tracks, zone, alarm, fps, show_mask_hint):
             continue   # only draw confirmed, currently visible objects
         x, y, w, h = obj.bbox
         color = (0, 0, 255) if obj.label == "PERSON" else (0, 255, 0)
-        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 1)
         cv2.putText(frame, f"ID {obj.object_id} {obj.label} {obj.direction()}",
                     (x, max(15, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
         pts = list(obj.trail)
@@ -270,7 +310,7 @@ def log_event(frame, tracks):
         writer = csv.writer(f)
         if new_file:
             writer.writerow(["timestamp", "objects", "labels", "snapshot"])
-        confirmed = [o for o in tracks.values() if o.age >= MIN_TRACK_AGE]
+        confirmed = [o for o in tracks.values() if o.age >= MIN_TRACK_AGE and o.missing == 0]
         writer.writerow([datetime.now().isoformat(timespec="seconds"),
                          len(confirmed),
                          "|".join(o.label for o in confirmed), path])
@@ -288,28 +328,54 @@ def parse_args():
                         help="run without a window (for testing on servers)")
     parser.add_argument("--max-frames", type=int, default=0,
                         help="stop after N frames (0 = run until quit)")
+    parser.add_argument("--model", default="best.pt")
+    parser.add_argument("--insect-model", default=None, help="Optional trained insect detection weights")
+    parser.add_argument("--confidence", type=float, default=0.35)
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    try:
+        from ultralytics import YOLO
+        models = [YOLO(args.model)]
+        if args.insect_model:
+            models.append(YOLO(args.insect_model))
+    except Exception as exc:
+        print(f"[ERROR] Cannot load recognition model: {exc}")
+        print("Install dependencies: pip install ultralytics opencv-python")
+        return 1
     source = int(args.source) if args.source.isdigit() else args.source
+    
     cap = cv2.VideoCapture(source)
+
     if not cap.isOpened():
         print(f"[ERROR] Cannot open source: {args.source}")
         return 1
+
+    if isinstance(source, int):
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_FPS, 30)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
     subtractor = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=25,
                                                     detectShadows=True)
     tracker = CentroidTracker()
     cascade = load_face_cascade()
-    use_haar = cascade is not None
+    use_haar = False
     use_zone = False
     show_mask = False
     is_webcam = isinstance(source, int)
 
     frame_count, alerts_saved = 0, 0
     last_alert, prev_time, fps = 0.0, time.time(), 0.0
+
+    recognized = []
+
+    if not args.no_display:
+        cv2.namedWindow("Motion Security Monitor", cv2.WINDOW_NORMAL)
+        cv2.resizeWindow("Motion Security Monitor", 1280, 960)
 
     while True:
         ok, frame = cap.read()
@@ -327,8 +393,15 @@ def main():
         mask = segment_motion(subtractor, blurred)
         detections = extract_detections(mask, zone) if frame_count > WARMUP_FRAMES else []
         tracks = tracker.update(detections)
+
+        if not tracks:
+            recognized = []
+        elif frame_count % 10 == 0:
+            recognized = recognize_objects(models, frame, args.confidence)
+            associate_recognition(tracks, recognized)
         if use_haar:
-            label_people(cascade, gray, tracks)
+            unknown = {k: o for k, o in tracks.items() if o.label == "UNKNOWN MOTION" and not o.missing}
+            label_people(cascade, gray, unknown)
 
         confirmed = [o for o in tracks.values() if o.age >= MIN_TRACK_AGE and o.missing == 0]
         alarm = len(confirmed) > 0
@@ -338,6 +411,7 @@ def main():
         prev_time = now
 
         output = draw_overlays(frame.copy(), tracks, zone, alarm, fps, show_mask)
+        draw_recognition(output, recognized)
         if alarm and now - last_alert > ALERT_COOLDOWN_SEC:
             log_event(output, tracks)
             last_alert = now
